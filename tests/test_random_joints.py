@@ -7,7 +7,7 @@ import pytest
 from .joints import misfit
 
 
-SEEDS = [1, 6, 7, 10, 11, 18, 19, 21, 23, 27, 30, 35, 39, 44, 45, 50, 54, 62, 79, 84]
+SEEDS = [1, 6, 7, 10, 11, 18, 19, 21, 23, 26, 27, 30, 35, 39, 44, 45, 48, 50, 54, 62, 79, 84, 198, 215, 245, 273]
 
 @pytest.mark.parametrize('seed', SEEDS)
 def test_joint(seed):

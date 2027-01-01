@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 from .names import FilletError
 from manifold3d import Manifold, Mesh64, OpType, Error, get_circular_segments
-from . import names as _names
+from . import closing, names as _names
 
 ROUND = 1e-6    # closer than this is the same place
 FINE = 1e-4     # nobody sees anything smaller
@@ -69,7 +69,7 @@ def fillet(part, query, r, sharp=40, uneven=None, fn=0, kind='fillet', miter=1):
             continue
         change = sum(abs(x - y) for x, y in zip(_shape(new.manifold), before))
         if best is None or change < best[0]: best = change, new
-        if not change: break
+        if not change or job.mends: break    # where the ball did not fit, it was led round anew
     if best is None: raise failed
     _warn_oversized(s, mask, best[1], r, kind)
     return best[1]
@@ -79,16 +79,20 @@ class Oversized(UserWarning):
     """A fillet or chamfer took away, or filled up, a whole flat face beside its edges, and went on past it"""
 
 def _warn_oversized(s, mask, new, r, kind):
-    """A radius that just fits still touches the plane of the face, as where a post turns into a dome"""
-    V = new.mesh_arrays()[0]
+    k = _oversized(s, mask, new, r)
+    if k is None: return
+    warnings.warn(f'this {kind} of {r:g} is too large for faces.{".".join(s.paths[k])}. It went right across it, which can change the size of the part. '
+        'Compare bounding_box(), or take a smaller one', Oversized, stacklevel=5)
+
+def _oversized(s, mask, new, r):
+    """Which face is gone. A radius that just fits still touches the plane of it, as where a post turns into a dome"""
+    shells = [closing._mesh(m)[0] for m in new.manifold.decompose() if abs(m.volume()) > 10*FINE*r**3]    # not crumbs
+    V = np.concatenate(shells) if shells else np.zeros((0, 3))
     for k in np.unique(s.surface[s.half_edges[3][mask]]):
         tri = np.flatnonzero((s.surface == k) & s.normals.any(1))
         n, on = s.normals[tri[0]], s.verts[s.tris[tri]]
         if abs((on - on[0, 0]) @ n).max() > ROUND*r: continue    # not flat
-        if not len(V) or abs((V - on[0, 0]) @ n).min() > 10*FINE*r:
-            warnings.warn(f'this {kind} of {r:g} is too large for faces.{".".join(s.paths[k])}. It went right across it, which can change the size of the part. '
-                'Compare bounding_box(), or take a smaller one', Oversized, stacklevel=5)
-            return
+        if not len(V) or abs((V - on[0, 0]) @ n).min() > 10*FINE*r: return k
 
 
 def _shape(manifold):
@@ -263,7 +267,7 @@ class _Net:
         shallow = np.zeros(len(own), bool)
         h = np.flatnonzero(same & slim[own])
         shallow[h] = self._depth(h) < job.uneven
-        fold = same & (shallow | shallow[self.twin])
+        fold = self.fold = same & (shallow | shallow[self.twin])
         self.chosen = mask | mask[self.twin]
         self.sharp = level < job.sharp
         self.wall = self.sharp & ~fold | self.chosen
@@ -364,6 +368,10 @@ class _Net:
 
     def walls_at(self, v):
         return [h for h in self.at[v] if self.wall[h]]
+
+    def same_kind(self, h):
+        """The chosen edges at the start of this one that are outside edges or inside edges like it"""
+        return [x for x in self.at[self.start[h]] if self.chosen[x] and self.convex[x] == self.convex[h]]
 
     def smooth(self, v):
         """The two walls at v, if they go on as one"""
@@ -554,6 +562,7 @@ class _Job:
         self.step, self.sagitta = 2*np.pi*r/fn, r*(1 - np.cos(np.pi/fn))
         self.turn = 2*np.pi/fn
         self.overlap = OVERLAP
+        self.mends = 0    # how many places the strips got wrong
 
     def fillet(self, part, mask, sizes):
         self.span = 0.    # how far from an outside edge the widest cut reaches
@@ -609,7 +618,8 @@ class _Job:
         if (missed or len(runs) > 1) and self.follow and not again and all(sign < 0 for _, sign, _ in runs):
             from .rolling import roll
             new = roll(part, net, self, runs)
-            if new is not None: return new
+            # Where it ran into a third face, the strips below are mended instead
+            if new is not None and self.misfits(part, new, net)[1] < .01: return new
         cones = self.cones(net, faces, runs) if self.flat else {}
         for _, tool, sign in cones.values(): (cut if sign > 0 else add).append(tool)
         turned = {}
@@ -617,6 +627,7 @@ class _Job:
             ball = self.path_of(slices, two)
             (cut if sign > 0 else add).append(self.corner(slices, two) - ball)
             for h, _, past in two: turned[h] = slices[0], past, ball
+        cuts = []
         for way, sign, slices in runs:
             planes, more, balls = ([], []), [0, 0], []
             for e, h in enumerate(way):
@@ -626,6 +637,8 @@ class _Job:
                 else:
                     out = slices[-1]['tan'] if e else -slices[0]['tan']
                     planes[e][:], more[e] = self.end_planes(net, faces[int(net.start[h])], h, out, sign, cones)
+            for h, cut_ in zip(way, planes):    # where it just ends, it has a flat end
+                if len(net.same_kind(h)) < 2: cuts += cut_
             for tool in self.tool(slices, not way, sign, planes, more):
                 (cut if sign > 0 else add).append(Manifold.batch_boolean([tool, *balls], OpType.Subtract) if balls else tool)
         for v, around in faces.items():
@@ -634,8 +647,8 @@ class _Job:
                 sign = 1 if net.convex[w[0]] else -1
                 (cut if sign > 0 else add).append(self.ball(net, v, around, sign))
 
-        if add: part = self.joined(part, add, OpType.Add)
-        if cut: part = self.joined(part, cut, OpType.Subtract)
+        if add: part = self.joined(part, add, OpType.Add, net, cuts)
+        if cut: part = self.joined(part, cut, OpType.Subtract, net, cuts)
         return part
 
     def leftovers(self, part, mask):
@@ -666,10 +679,50 @@ class _Job:
             return [i for i in crumbs if pieces[i][0] < most[origin[i]]]
         return found
 
-    def joined(self, part, tools, op):
-        tool = _new(Manifold.batch_boolean(tools, OpType.Add), self.kind)
-        m = Manifold.batch_boolean([part.manifold, tool.manifold], op)
-        return _solid(m, _names.join(m, part.names, tool.names))
+    def joined(self, part, tools, op, net, cuts):
+        def join(tools):
+            tool = _new(Manifold.batch_boolean(tools, OpType.Add), self.kind)
+            m = Manifold.batch_boolean([part.manifold, tool.manifold], op)
+            return _solid(m, _names.join(m, part.names, tool.names)), tool.manifold.original_id()
+        new, id = join(tools)
+        # A ball that is too large for a pocket would fill all of it
+        if self.flat or op == OpType.Subtract or _oversized(net.s, net.chosen, new, self.r) is not None: return new
+        def added(x): return x.manifold.volume() - part.manifold.volume()
+        bad = every = self.misfits(part, new, net, cuts, id)[0]
+        first = added(new)
+        for _ in range(3):
+            again = len(bad) and self.mended(part.manifold, tools, every, bad, net)
+            if not again: break
+            other, id = join(again)
+            left = self.misfits(part, other, net, cuts, id)[0]
+            if closing.areas(left).sum() > closing.areas(bad).sum() or added(other) > 2*first: break
+            new, bad, every = other, left, np.concatenate((every, left))
+            self.mends += 1
+        return new
+
+    def misfits(self, part, new, net, cuts=(), id=None):
+        """Where the ball does not fit on what is new, and how much of it that is"""
+        # Flats on a coarse fillet are this far from round, and an uneven face is this far from the ball
+        limit = max(.04 + 3*self.sagitta/self.r, self.uneven/self.r if net.fold.any() else 0)
+        return closing.misfits(part.manifold, new.manifold, id, self.r, cuts, limit)
+
+    def mended(self, part, tools, every, bad, net):
+        """The tools, with others in place of them where the ball did not fit, if there are still places where it does not"""
+        r, boxes, more = self.r, [], []
+        if not closing.places(bad, r): return None
+        # Another inside edge, that was not chosen, would be filled too, and a fillet that just ends would be rounded
+        others = net.sharp & net.wall & ~net.convex & ~net.chosen
+        inside = net.chosen & ~net.convex
+        ends = [int(net.start[h]) for h in np.flatnonzero(inside) if len(net.same_kind(h)) < 2]
+        a, b, tips = net.P[net.start[others]], net.P[net.end[others]], net.P[ends]
+        for lo, hi in closing.places(every, r):
+            x = np.linspace(a, b, 9).reshape(-1, 3)
+            if any(((y > lo) & (y < hi)).all(1).any() for y in (x, tips)): continue
+            tool = closing.fill(part, lo, hi, r, self.k, self.turn)
+            if tool is None: continue
+            more.append(tool)
+            boxes.append(closing._box(lo + closing.OVER*r, hi - closing.OVER*r))
+        return more and [Manifold.batch_boolean([Manifold.batch_boolean(tools, OpType.Add), *boxes], OpType.Subtract), *more]
 
     def rest_of(self, part, net, done, new):
         """The chosen edges that are still to do, in a part where some are done, and their sizes"""
@@ -1596,6 +1649,7 @@ class _Job:
         some[shell[round_]] = all_[shell[round_]] = True
         all_[shell[~round_]] = False
         drop |= some & (depth < 0) & (depth > -self.uneven) | all_ & (volume < volume.max())
+        if self.mends: drop |= some & (volume < 10*FINE*r**3) & (volume > -4*r**3)    # or a hollow without room for the ball
         solid = [i for i in np.unique(shell[~round_]) if volume[i] > 0 and not drop[i]]
         if len(solid) > 1:
             crumbs = leftovers([(volume[i], depth[i], V[np.unique(T[shell == i])], q[(shell == i) & ~round_]) for i in solid])

@@ -164,6 +164,8 @@ with `miter_limit=2` those under 60° stay round. the [readme](../README.md#fill
 - on `opencascade`, a chamfer only turns round a corner where the walls stand square on a flat face. else it raises `FilletError`,
   and `join_type='miter'` may do
 - strongly crumpled meshes can raise `FilletError`, or keep a tiny tunnel
+- where two solids meet at an odd angle, the ball is led round each crowded place anew. that takes a few times as long, and can leave
+  tunnels too small to see
 - opposite fillets that touch exactly (`r` is half the thickness) can leave tunnels too small to see
 - an `r` too large for a flat face can make the part smaller. when that whole face is gone, `manifold` gives an `Oversized` warning, and `opencascade` raises `FilletError`
 - `r` well above the size of the part gets less exact, and not always with a warning. compare `volume()` and `bounding_box()`
