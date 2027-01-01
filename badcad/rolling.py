@@ -44,7 +44,7 @@ class Side:
         return np.min(-self.planes(q)[ahead]/speed[ahead], initial=np.inf)
 
 
-def trace(job, sides, start, step):
+def trace(job, sides, start, step, most):
     """Follow the intersection of the two offsets, one radius from either side."""
     r, eps = job.r, ROUND*job.r
 
@@ -61,7 +61,7 @@ def trace(job, sides, start, step):
     first = at(start['c'], start['tan'])
     path = [first]
     # Abort a walk that never returns to its starting section.
-    for _ in range(10000):
+    for _ in range(most):
         x = path[-1]
         c, t = x['c'], x['tan']
         distance = step
@@ -106,28 +106,30 @@ def seam(net, job, runs, step):
         check(len(ids) == 2)
         sides = [Side(net, np.flatnonzero(groups == i), ROUND*job.r) for i in ids]
         candidates, loop_step = runs, step
+        points = net.P[loop.vertices]
+        perimeter = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).sum()
         if len(loops) > 1:
-            points = net.P[loop.vertices]
             candidates = [run for run in runs if (
                 edges[run[0][0]] if run[0] else
                 np.min(np.linalg.norm(points - run[2][0]['p'], axis=1)) < ROUND*job.r
             )]
             # A short seam can complete a turn before the trace recognizes
             # its return. Keep a radius-based floor for nearly collapsed loops.
-            perimeter = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).sum()
             loop_step = min(step, max(perimeter/96, job.r/64))
-        paths.append(trace_seam(job, sides, candidates, loop_step))
+        # Each step is a full one or ends at a crease, so a walk that returns takes far fewer
+        most = int(4*((perimeter + 2*np.pi*job.r)/loop_step + sum(len(side.faces) for side in sides)))
+        paths.append(trace_seam(job, sides, candidates, loop_step, most))
     return paths
 
 
-def trace_seam(job, sides, runs, step):
+def trace_seam(job, sides, runs, step, most):
     runs = sorted(runs, key=lambda run: np.linalg.norm(run[2][0]['p']-run[2][-1]['p']), reverse=True)
     for _, _, slices in runs:
         start = slices[len(slices)//2]
         c = start['c']
         if job.rest_on(sides, c, start['tan'], c) is not None: break
     else: raise _Stop
-    path = trace(job, sides, start, step)
+    path = trace(job, sides, start, step, most)
     # Keep the interior of each arc on its ball. Moving an entire arc when
     # its endpoint doubles back can sweep the strip through the old solid.
     for x in path: x['arc'] = job.arc(x)
